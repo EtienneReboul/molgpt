@@ -9,6 +9,8 @@ python evaluate/plot_properties.py gen_classic_300k.csv gen_block_300k.csv
 python evaluate/plot_properties.py gen_classic_300k.csv gen_block_300k.csv gen_smiles_selection_300k.csv --jobs 8
 """
 
+from __future__ import annotations
+
 import argparse
 import hashlib
 import os
@@ -50,9 +52,10 @@ KDE_PTS = 400
 
 DATASET_STYLES: list[tuple[str, str, str]] = [
     # (filename keyword, legend label, hex color)
-    ("classic",    "RDKIT default canonical SMILES", "#ff7f0e"),
-    ("block",      "block SMILES",                   "#2ca02c"),
-    ("smiles_sel", "selected SMILES",                "#d62728"),
+    ("mcts",       "block MCTS",                          "#9467bd"),
+    ("classic",    "MolGPT RDKIT default canonical SMILES", "#ff7f0e"),
+    ("block",      "MolGPT block SMILES",                   "#2ca02c"),
+    ("smiles_sel", "MolGPT selected SMILES",                "#d62728"),
 ]
 
 MOSES_LABEL = "MOSES"
@@ -153,8 +156,16 @@ def load_moses_props(moses_path: str, cache_dir: str, n_jobs: int = -1) -> pd.Da
 
 # ── Generated CSV loader ──────────────────────────────────────────────────────
 
-def load_generated_csv(path: str, n_jobs: int = -1) -> pd.DataFrame:
-    """Load a generate.py CSV, rename columns, compute missing properties."""
+def load_generated_csv(path: str, cache_dir: str = DEFAULT_CACHE, n_jobs: int = -1) -> pd.DataFrame:
+    """Load a generate.py CSV, rename columns, compute missing properties, cache to parquet."""
+    os.makedirs(cache_dir, exist_ok=True)
+    tag        = _file_hash(path)
+    cache_file = os.path.join(cache_dir, f"sample_props_{tag}.parquet")
+
+    if os.path.exists(cache_file):
+        print(f"[cache] Loading sample properties from {cache_file}")
+        return pd.read_parquet(cache_file)
+
     df = pd.read_csv(path, usecols=lambda c: c != "molecule")
     df = df.rename(columns={"sas": "sa_score", "logp": "crippen_logp"})
     df = df.dropna(subset=["smiles"]).reset_index(drop=True)
@@ -165,6 +176,8 @@ def load_generated_csv(path: str, n_jobs: int = -1) -> pd.DataFrame:
         extra = pd.DataFrame(compute_properties(df["smiles"], n_jobs=n_jobs)[missing])
         df    = pd.concat([df, extra], axis=1)
 
+    df.to_parquet(cache_file, index=False)
+    print(f"[cache] Saved to {cache_file}")
     return df
 
 
@@ -191,30 +204,58 @@ def _canonicalize(smi: str) -> str | None:
     return Chem.MolToSmiles(mol) if mol is not None else None
 
 
-def filter_novel_unique(df: pd.DataFrame, moses_smiles_set: set[str]) -> pd.DataFrame:
+def filter_novel_unique(
+    df: pd.DataFrame,
+    moses_smiles_set: set[str],
+    n_total: int | None = None,
+) -> tuple[pd.DataFrame, dict]:
     """
     Keep only novel (not in MOSES) and unique molecules.
-    Canonicalizes generated SMILES before both comparisons.
+    Returns (filtered_df, stats_dict).
+
+    stats keys: n_total, n_valid, validity, n_unique, uniqueness, n_novel, novelty
     """
     n0 = len(df)
     df = df.copy()
-    df["_canon"] = df["smiles"].apply(_canonicalize)
 
+    # Validity from the CSV column takes priority; fall back to n_valid / n_total
+    csv_validity: float | None = None
+    if "validity" in df.columns:
+        csv_validity = float(df["validity"].iloc[0])
+
+    df["_canon"] = df["smiles"].apply(_canonicalize)
     df = df.dropna(subset=["_canon"])
-    n_valid = len(df)
+    n_valid  = len(df)
 
     df = df.drop_duplicates(subset=["_canon"])
     n_unique = len(df)
 
     df = df[~df["_canon"].isin(moses_smiles_set)]
-    n_novel = len(df)
+    n_novel  = len(df)
 
+    uniqueness = n_unique / n_valid  if n_valid  else 0.0
+    novelty    = n_novel  / n_unique if n_unique else 0.0
+
+    if csv_validity is not None:
+        validity = csv_validity
+    elif n_total is not None:
+        validity = n_valid / n_total
+    else:
+        validity = None
+
+    val_str = f"{validity:.1%}" if validity is not None else "n/a"
     print(
-        f"[filter] {n0:,} total  →  {n_valid:,} valid"
-        f"  →  {n_unique:,} unique  →  {n_novel:,} novel"
-        f"  (novelty {n_novel/n_unique:.1%}, uniqueness {n_unique/n_valid:.1%})"
+        f"[filter] {n0:,} total  →  {n_valid:,} valid ({val_str})"
+        f"  →  {n_unique:,} unique ({uniqueness:.1%})"
+        f"  →  {n_novel:,} novel ({novelty:.1%})"
     )
-    return df.drop(columns=["_canon"]).reset_index(drop=True)
+
+    stats = dict(
+        n_total=n_total, n_valid=n_valid, validity=validity,
+        n_unique=n_unique, uniqueness=uniqueness,
+        n_novel=n_novel, novelty=novelty,
+    )
+    return df.drop(columns=["_canon"]).reset_index(drop=True), stats
 
 # ── Plot helpers ──────────────────────────────────────────────────────────────
 
@@ -302,9 +343,9 @@ def plot_property_panel(
 
         ax.set_title(panel_title, fontsize=10, pad=5)
 
-    # ── Legend in the 9th cell ────────────────────────────────────────────────
+    # ── Legend + stats in the 9th cell ───────────────────────────────────────
     axes[2][2].set_visible(False)
-    leg_ax = fig.add_axes([0.68, 0.06, 0.28, 0.26])
+    leg_ax = fig.add_axes([0.675, 0.04, 0.30, 0.30])
     leg_ax.set_axis_off()
     handles = [
         Line2D([0], [0], color=color, linewidth=3, label=label)
@@ -313,7 +354,7 @@ def plot_property_panel(
     leg = leg_ax.legend(
         handles=handles, title="Dataset",
         title_fontsize=10, fontsize=9,
-        loc="center", frameon=True,
+        loc="upper center", frameon=True,
         framealpha=0.85, edgecolor="#cccccc",
     )
     leg.get_frame().set_linewidth(0.6)
@@ -356,6 +397,11 @@ def main():
         "--out", default=None,
         help="Output filename (stem only, no extension). Default: combined names.",
     )
+    parser.add_argument(
+        "--total", type=int, default=300_000,
+        help="Total molecules attempted during generation (default: 300000). "
+             "Used to compute validity when the CSV has no 'validity' column.",
+    )
     args = parser.parse_args()
 
     os.makedirs(args.figure, exist_ok=True)
@@ -363,6 +409,7 @@ def main():
     moses_props      = load_moses_props(args.moses, args.cache, n_jobs=args.jobs)
     moses_smiles_set = build_moses_smiles_set(args.moses)
     datasets: list[tuple[str, str, pd.DataFrame]] = [(MOSES_LABEL, MOSES_COLOR, moses_props)]
+    all_stats: dict[str, dict] = {}
 
     for sample_path in args.samples:
         if not os.path.exists(sample_path):
@@ -370,9 +417,10 @@ def main():
             continue
         label, color = label_and_color(sample_path)
         print(f"\n[load] {sample_path}  →  \"{label}\"")
-        df = load_generated_csv(sample_path, n_jobs=args.jobs)
-        df = filter_novel_unique(df, moses_smiles_set)
+        df = load_generated_csv(sample_path, cache_dir=args.cache, n_jobs=args.jobs)
+        df, sample_stats = filter_novel_unique(df, moses_smiles_set, n_total=args.total)
         datasets.append((label, color, df))
+        all_stats[label] = sample_stats
 
     if len(datasets) == 1:
         print("[error] No valid sample files found.", file=sys.stderr)

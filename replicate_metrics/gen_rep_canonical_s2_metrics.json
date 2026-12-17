@@ -1,0 +1,17 @@
+{
+  "csv_name": "gen_rep_canonical_s2",
+  "source": "exact_metrics.py (recomputed from sample CSV)",
+  "gen_size": 300000,
+  "batch_size": 512,
+  "gen_iter": 586,
+  "count": 1,
+  "n_requested": 300032,
+  "n_valid": 298440,
+  "n_unique": 290062,
+  "n_novel": 229729,
+  "n_reference": 1577768,
+  "validity": 0.9946938993174061,
+  "unique": 0.9719273555823617,
+  "novelty": 0.7919996414559646,
+  "novelty_reference": "datasets/molgpt_classic.csv"
+}

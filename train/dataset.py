@@ -1,9 +1,13 @@
+import logging
 import torch
 from torch.utils.data import Dataset
 from utils import SmilesEnumerator
 import numpy as np
 import math
-from smiles_tokenization import tokenize_and_pad
+from smiles_tokenization import tokenize_and_pad, tokenize_smiles
+
+logger = logging.getLogger(__name__)
+
 
 class SmileDataset(Dataset):
 
@@ -24,7 +28,53 @@ class SmileDataset(Dataset):
         self.tfm = SmilesEnumerator()
         self.aug_prob = aug_prob
         self.tokenization_mode = getattr(args, 'tokenization_mode', 'classic')
-    
+        # Reasons for which a randomisation has already been rejected, so each
+        # one is logged once per worker process instead of once per molecule.
+        self._aug_rejected = set()
+
+    def randomize(self, smiles):
+        """A randomised SMILES for the same molecule, or `smiles` unchanged.
+
+        SmilesEnumerator.randomize_smiles() raises on anything RDKit cannot
+        parse and knows nothing about this model's fixed geometry, so three
+        outcomes are rejected in favour of the original string:
+
+          * RDKit cannot parse the input, or re-writing it fails;
+          * the randomised form needs more tokens than block_size, which
+            tokenize_and_pad() would silently truncate into a training target
+            that is no longer a molecule;
+          * it contains a token outside the vocabulary, which would raise a
+            KeyError below and kill the run mid-epoch.
+
+        On MOSES none of the three fires (20k training molecules sampled: worst
+        case 54 tokens against a block_size of 54, no out-of-vocabulary tokens),
+        so these are guard rails rather than a silent rewrite of the experiment.
+        The first rejection per reason per worker is logged, so a run where they
+        do fire says so in its log instead of failing quietly.
+        """
+        try:
+            randomized = self.tfm.randomize_smiles(smiles)
+        except Exception:
+            randomized, reason = None, 'rdkit could not randomise it'
+        else:
+            tokens = tokenize_smiles(randomized, self.tokenization_mode)
+            if len(tokens) > self.max_len:
+                randomized, reason = None, f'needs {len(tokens)} tokens > block_size {self.max_len}'
+            elif not set(tokens) <= self.stoi.keys():
+                oov = sorted(set(tokens) - self.stoi.keys())
+                randomized, reason = None, f'out-of-vocabulary token(s) {oov}'
+
+        if randomized is None:
+            if reason not in self._aug_rejected:
+                self._aug_rejected.add(reason)
+                logger.warning(
+                    'randomisation rejected, keeping the original SMILES (%s); '
+                    'first occurrence of this reason in this worker, e.g. %r',
+                    reason, smiles,
+                )
+            return smiles
+        return randomized
+
     def __len__(self):
         if self.debug:
             return math.ceil(len(self.data) / (self.max_len + 1))
@@ -36,9 +86,8 @@ class SmileDataset(Dataset):
         smiles = smiles.strip()
         scaffold = scaffold.strip()
 
-        p = np.random.uniform()
-        if p < self.aug_prob:
-            smiles = self.tfm.randomize_smiles(smiles)
+        if self.aug_prob > 0 and np.random.uniform() < self.aug_prob:
+            smiles = self.randomize(smiles)
 
         smiles = tokenize_and_pad(smiles, self.max_len, self.tokenization_mode)
         scaffold = tokenize_and_pad(scaffold, self.scaf_max_len, self.tokenization_mode)

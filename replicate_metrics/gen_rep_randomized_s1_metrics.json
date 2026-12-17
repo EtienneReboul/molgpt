@@ -1,0 +1,17 @@
+{
+  "csv_name": "gen_rep_randomized_s1",
+  "source": "exact_metrics.py (recomputed from sample CSV)",
+  "gen_size": 300000,
+  "batch_size": 512,
+  "gen_iter": 586,
+  "count": 1,
+  "n_requested": 300032,
+  "n_valid": 297864,
+  "n_unique": 293248,
+  "n_novel": 251345,
+  "n_reference": 1577768,
+  "validity": 0.9927741040955631,
+  "unique": 0.9845029946552789,
+  "novelty": 0.8571072948494107,
+  "novelty_reference": "datasets/molgpt_classic.csv"
+}

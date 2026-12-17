@@ -5,14 +5,13 @@ from rdkit.Chem import Crippen
 from rdkit.Chem.Descriptors import ExactMolWt
 from rdkit import Chem
 import math
+import json
 from tqdm import tqdm
 import argparse
 from model import GPT, GPTConfig
 import pandas as pd
 import torch
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
 import re
 from rdkit.Chem import RDConfig
 
@@ -34,6 +33,46 @@ def encode_context(sequence, stoi, tokenization_mode):
 def encode_padded(sequence, stoi, max_len, tokenization_mode):
         tokens = tokenize_and_pad(sequence, max_len, tokenization_mode)
         return torch.tensor([stoi[token] for token in tokens], dtype=torch.long)
+
+
+def build_novelty_reference(train_smiles, tokenization_mode, reference_csv=None):
+        """The set of training molecules a generated molecule is novel against.
+
+        Novelty is a string comparison, and the generated SMILES have been put
+        through Chem.MolToSmiles, so the reference has to be canonical too.
+        Taking the training column as it stands -- which is what this script used
+        to do -- is only correct when that column is already canonical. For a
+        dataset written in any other notation nothing ever matches and novelty
+        comes out as exactly 1.000, which is how this was found.
+
+        Canonicalising the training column recovers the molecule whenever the
+        notation still describes one, non-canonical atom ordering and explicit
+        bonds included. It does NOT for block tokenisation, where the training
+        string is the molecule cut into fragments: canonicalising
+        'frag1.frag2' gives a disconnected structure, not the parent. Those
+        datasets need --novelty_reference pointing at a CSV that holds the same
+        molecules whole, i.e. the canonical dataset the blocks were built from.
+        """
+        if reference_csv is not None:
+                reference = pd.read_csv(reference_csv)
+                reference.columns = reference.columns.str.lower()
+                split_column = 'split' if 'split' in reference.columns else 'source'
+                if split_column in reference.columns:
+                        reference = reference[reference[split_column] == 'train']
+                train_smiles = reference['smiles'].dropna()
+                print(f'Novelty reference: {len(train_smiles)} training SMILES from {reference_csv}')
+        elif tokenization_mode == 'block':
+                raise SystemExit(
+                        'Refusing to measure novelty against a block-tokenised training set: a '
+                        'fragmented string does not canonicalise back to the parent molecule, so '
+                        'every generated molecule would count as novel. Pass --novelty_reference '
+                        'with the canonical dataset these blocks were built from.'
+                )
+
+        canonical = {canonic_smiles(s) for s in train_smiles}
+        canonical.discard(None)
+        print(f'Novelty reference: {len(canonical)} canonical training molecules')
+        return canonical
 
 
 # python generate.py --model_weight guacamol_nocond_new.pt --data_name guacamol2 --csv_name guacamol_temp1_nocond_30k --gen_size 1000 --vocab_size 94 --block_size 100
@@ -60,6 +99,7 @@ if __name__ == '__main__':
         parser.add_argument('--tokenization_mode', type=str, default='classic', choices=['classic', 'block'], help='tokenization mode for inputs and scaffold strings', required=False)
         parser.add_argument('--block_vocab_path', type=str, default=None, help='path to a block token list (.txt or .json) used when tokenization_mode=block', required=False)
         parser.add_argument('--start_context', type=str, default='C', help='initial context token or dot-separated block string for generation', required=False)
+        parser.add_argument('--novelty_reference', type=str, default=None, help='CSV whose train split holds the same molecules in a notation that canonicalises back to them; required for --tokenization_mode block', required=False)
 
         args = parser.parse_args()
 
@@ -84,6 +124,14 @@ if __name__ == '__main__':
         else:
             smiles = data[data[split_col]!='test']['smiles']
             scaf = data[data[split_col]!='test'][scaf_col] if scaf_col else pd.Series([], dtype=str)
+
+        # Built once, before the model is loaded, so a bad --novelty_reference
+        # fails in seconds rather than after hours of sampling.
+        novelty_reference = build_novelty_reference(
+            data[data[split_col]=='train']['smiles'],
+            args.tokenization_mode,
+            args.novelty_reference,
+        )
 
         # scaffold = data[data['split']!='test_scaffolds']['scaffold_smiles']
         # lens = [len(i.strip()) for i in scaffold.values]
@@ -276,10 +324,7 @@ if __name__ == '__main__':
 
             canon_smiles = [canonic_smiles(s) for s in results['smiles']]
             unique_smiles = list(set(canon_smiles))
-            if 'moses' in args.data_name:
-                    novel_ratio = check_novelty(unique_smiles, set(data[data['split']=='train']['smiles']))   # replace 'source' with 'split' for moses
-            else:
-                    novel_ratio = check_novelty(unique_smiles, set(data[data[split_col]=='train']['smiles']))
+            novel_ratio = check_novelty(unique_smiles, novelty_reference)
 
 
             print('Valid ratio: ', np.round(len(results)/(args.batch_size*gen_iter), 3))
@@ -292,9 +337,9 @@ if __name__ == '__main__':
             results['logp'] = results['molecule'].apply(lambda x: Crippen.MolLogP(x) )
             results['tpsa'] = results['molecule'].apply(lambda x: CalcTPSA(x) )
             # results['temperature'] = temp
-            results['validity'] = np.round(len(results)/(args.batch_size*gen_iter), 3)
-            results['unique'] = np.round(len(unique_smiles)/len(results), 3)
-            results['novelty'] = np.round(novel_ratio/100, 3)
+            results['validity'] = len(results)/(args.batch_size*gen_iter)
+            results['unique'] = len(unique_smiles)/len(results)
+            results['novelty'] = novel_ratio/100
             all_dfs.append(results)
 
         
@@ -343,10 +388,7 @@ if __name__ == '__main__':
 
                 canon_smiles = [canonic_smiles(s) for s in results['smiles']]
                 unique_smiles = list(set(canon_smiles))
-                if 'moses' in args.data_name:
-                        novel_ratio = check_novelty(unique_smiles, set(data[data['split']=='train']['smiles']))   # replace 'source' with 'split' for moses
-                else:
-                        novel_ratio = check_novelty(unique_smiles, set(data[data[split_col]=='train']['smiles']))
+                novel_ratio = check_novelty(unique_smiles, novelty_reference)
 
 
                 print(f'Condition: {c}')
@@ -367,9 +409,9 @@ if __name__ == '__main__':
                 results['logp'] = results['molecule'].apply(lambda x: Crippen.MolLogP(x) )
                 results['tpsa'] = results['molecule'].apply(lambda x: CalcTPSA(x) )
                 # results['temperature'] = temp
-                results['validity'] = np.round(len(results)/(args.batch_size*gen_iter), 3)
-                results['unique'] = np.round(len(unique_smiles)/len(results), 3)
-                results['novelty'] = np.round(novel_ratio/100, 3)
+                results['validity'] = len(results)/(args.batch_size*gen_iter)
+                results['unique'] = len(unique_smiles)/len(results)
+                results['novelty'] = novel_ratio/100
                 all_dfs.append(results)
 
 
@@ -415,10 +457,7 @@ if __name__ == '__main__':
 
                 canon_smiles = [canonic_smiles(s) for s in results['smiles']]
                 unique_smiles = list(set(canon_smiles))
-                if 'moses' in args.data_name:
-                        novel_ratio = check_novelty(unique_smiles, set(data[data['split']=='train']['smiles']))   # replace 'source' with 'split' for moses
-                else:
-                        novel_ratio = check_novelty(unique_smiles, set(data[data[split_col]=='train']['smiles']))
+                novel_ratio = check_novelty(unique_smiles, novelty_reference)
 
 
                 print(f'Scaffold: {j}')
@@ -434,9 +473,9 @@ if __name__ == '__main__':
                 results['logp'] = results['molecule'].apply(lambda x: Crippen.MolLogP(x) )
                 results['tpsa'] = results['molecule'].apply(lambda x: CalcTPSA(x) )
                 # results['temperature'] = temp
-                results['validity'] = np.round(len(results)/(args.batch_size*gen_iter), 3)
-                results['unique'] = np.round(len(unique_smiles)/len(results), 3)
-                results['novelty'] = np.round(novel_ratio/100, 3)
+                results['validity'] = len(results)/(args.batch_size*gen_iter)
+                results['unique'] = len(unique_smiles)/len(results)
+                results['novelty'] = novel_ratio/100
                 all_dfs.append(results)
 
 
@@ -487,10 +526,7 @@ if __name__ == '__main__':
 
                     canon_smiles = [canonic_smiles(s) for s in results['smiles']]
                     unique_smiles = list(set(canon_smiles))
-                    if 'moses' in args.data_name:
-                            novel_ratio = check_novelty(unique_smiles, set(data[data['split']=='train']['smiles']))   # replace 'source' with 'split' for moses
-                    else:
-                            novel_ratio = check_novelty(unique_smiles, set(data[data[split_col]=='train']['smiles']))
+                    novel_ratio = check_novelty(unique_smiles, novelty_reference)
 
 
                     print(f'Condition: {c}')
@@ -513,9 +549,9 @@ if __name__ == '__main__':
                     results['logp'] = results['molecule'].apply(lambda x: Crippen.MolLogP(x) )
                     results['tpsa'] = results['molecule'].apply(lambda x: CalcTPSA(x) )
                     # results['temperature'] = temp
-                    results['validity'] = np.round(len(results)/(args.batch_size*gen_iter), 3)
-                    results['unique'] = np.round(len(unique_smiles)/len(results), 3)
-                    results['novelty'] = np.round(novel_ratio/100, 3)
+                    results['validity'] = len(results)/(args.batch_size*gen_iter)
+                    results['unique'] = len(unique_smiles)/len(results)
+                    results['novelty'] = novel_ratio/100
                     all_dfs.append(results)
 
 
@@ -525,13 +561,41 @@ if __name__ == '__main__':
         unique_smiles = list(set(results['smiles']))
         canon_smiles = [canonic_smiles(s) for s in results['smiles']]
         unique_smiles = list(set(canon_smiles))
-        if 'moses' in args.data_name:
-                novel_ratio = check_novelty(unique_smiles, set(data[data['split']=='train']['smiles']))    # replace 'source' with 'split' for moses
-        else:
-                novel_ratio = check_novelty(unique_smiles, set(data[data[split_col]=='train']['smiles']))
+        novel_ratio = check_novelty(unique_smiles, novelty_reference)
                
 
         print('Valid ratio: ', np.round(len(results)/(args.batch_size*gen_iter*count), 3))
         print('Unique ratio: ', np.round(len(unique_smiles)/len(results), 3))
         print('Novelty ratio: ', np.round(novel_ratio/100, 3))
+
+        # Integer counts, not just ratios. The counts are the primitive record:
+        # any precision can be re-derived from them, they survive being read back
+        # by a different pandas, and they make the denominators explicit (note
+        # that validity divides by batch_size*gen_iter*count, which exceeds
+        # --gen_size whenever gen_size is not a multiple of batch_size). Written
+        # as a small sidecar so a replicate study can keep the metrics for every
+        # run while deleting the multi-megabyte sample CSVs.
+        canonical_unique = {s for s in unique_smiles if s is not None}
+        n_novel = len(canonical_unique - novelty_reference)
+        n_requested = args.batch_size * gen_iter * count
+        metrics = {
+                'csv_name': args.csv_name,
+                'model_weight': args.model_weight,
+                'novelty_reference': args.novelty_reference,
+                'gen_size': args.gen_size,
+                'batch_size': args.batch_size,
+                'gen_iter': gen_iter,
+                'count': count,
+                'n_requested': n_requested,
+                'n_valid': int(len(results)),
+                'n_unique': len(canonical_unique),
+                'n_novel': n_novel,
+                'n_reference': len(novelty_reference),
+                'validity': len(results) / n_requested,
+                'unique': len(canonical_unique) / len(results),
+                'novelty': n_novel / len(canonical_unique) if canonical_unique else 0.0,
+        }
+        with open(args.csv_name + '_metrics.json', 'w') as handle:
+                json.dump(metrics, handle, indent=2)
+        print('Metrics written to ' + args.csv_name + '_metrics.json')
 

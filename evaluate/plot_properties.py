@@ -53,6 +53,9 @@ KDE_PTS = 400
 DATASET_STYLES: list[tuple[str, str, str]] = [
     # (filename keyword, legend label, hex color)
     ("mcts",       "block MCTS",                          "#9467bd"),
+    # Matched ahead of "classic", which is a substring of this run's filename:
+    # label_and_color() returns on the first keyword it finds in the name.
+    ("classic_aug", "MolGPT randomized canonical SMILES",   "#8c564b"),
     ("classic",    "MolGPT RDKIT default canonical SMILES", "#ff7f0e"),
     ("block",      "MolGPT block SMILES",                   "#2ca02c"),
     ("smiles_sel", "MolGPT selected SMILES",                "#d62728"),

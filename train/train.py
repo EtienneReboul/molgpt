@@ -59,10 +59,21 @@ if __name__ == '__main__':
                         help='resume training from existing checkpoint at ckpt_path')
     parser.add_argument('--grad_accumulation_steps', type=int, default=1,
                         help='accumulate gradients over N batches; effective batch = batch_size * N')
+    parser.add_argument('--seed', type=int, default=42,
+                        help="random seed; vary it to train replicates of the same condition", required=False)
 
     args = parser.parse_args()
 
-    set_seed(42)
+    # 42 is upstream's hardcoded value, kept as the default so existing runs
+    # reproduce. It seeds weight init, batch order and -- through the fork that
+    # starts the dataloader workers, which inherit numpy's state -- the
+    # randomisation stream behind --aug_prob. Note that PyTorch reseeds torch
+    # but not numpy per worker, so the workers share one numpy stream; they draw
+    # from it independently and apply the permutations to disjoint molecules, so
+    # augmentation still varies per molecule, but the draws are correlated
+    # across workers. That is upstream MolGPT's behaviour and is left as is, so
+    # that this run differs from the published ones in --aug_prob alone.
+    set_seed(args.seed)
 
     data = pd.read_csv('datasets/' + args.data_name + '.csv')
     data = data.dropna(axis=0).reset_index(drop=True)
@@ -113,21 +124,24 @@ if __name__ == '__main__':
         scaffold_max_len = max(lens) if lens else 1
         print('Scaffold max len: ', scaffold_max_len)
 
-        smiles = [i + str('<')*(max_len - len(regex.findall(i.strip())))
-                    for i in smiles]
-        vsmiles = [i + str('<')*(max_len - len(regex.findall(i.strip())))
-                    for i in vsmiles]
-
-        scaffold = [i + str('<')*(scaffold_max_len -
-                                    len(regex.findall(i.strip()))) for i in scaffold]
-        vscaffold = [i + str('<')*(scaffold_max_len -
-                                    len(regex.findall(i.strip()))) for i in vscaffold]
-
-        whole_string = ['#', '%10', '%11', '%12', '(', ')', '-', '1', '2', '3', '4', '5', '6', '7', '8', '9', '<', '=', 'B', 'Br', 'C', 'Cl', 'F', 'I', 'N', 'O', 'P', 'S', '[B-]', '[BH-]', '[BH2-]', '[BH3-]', '[B]', '[C+]', '[C-]', '[CH+]', '[CH-]', '[CH2+]', '[CH2]', '[CH]', '[F+]', '[H]', '[I+]', '[IH2]', '[IH]', '[N+]', '[N-]', '[NH+]', '[NH-]', '[NH2+]', '[NH3+]', '[N]', '[O+]', '[O-]', '[OH+]', '[O]', '[P+]', '[PH+]', '[PH2+]', '[PH]', '[S+]', '[S-]', '[SH+]', '[SH]', '[Se+]', '[SeH+]', '[SeH]', '[Se]', '[Si-]', '[SiH-]', '[SiH2]', '[SiH]', '[Si]', '[b-]', '[bH-]', '[c+]', '[c-]', '[cH+]', '[cH-]', '[n+]', '[n-]', '[nH+]', '[nH]', '[o+]', '[s+]', '[sH+]', '[se+]', '[se]', 'b', 'c', 'n', 'o', 'p', 's']
+        whole_string =['#', '%10', '%11', '%12', '(', ')', '-', '1', '2', '3', '4', '5', '6', '7', '8', '9', '<', '=', 'B', 'Br', 'C', 'Cl', 'F', 'I', 'N', 'O', 'P', 'S', '[B-]', '[BH-]', '[BH2-]', '[BH3-]', '[B]', '[C+]', '[C-]', '[CH+]', '[CH-]', '[CH2+]', '[CH2]', '[CH]', '[F+]', '[H]', '[I+]', '[IH2]', '[IH]', '[N+]', '[N-]', '[NH+]', '[NH-]', '[NH2+]', '[NH3+]', '[N]', '[O+]', '[O-]', '[OH+]', '[O]', '[P+]', '[PH+]', '[PH2+]', '[PH]', '[S+]', '[S-]', '[SH+]', '[SH]', '[Se+]', '[SeH+]', '[SeH]', '[Se]', '[Si-]', '[SiH-]', '[SiH2]', '[SiH]', '[Si]', '[b-]', '[bH-]', '[c+]', '[c-]', '[cH+]', '[cH-]', '[n+]', '[n-]', '[nH+]', '[nH]', '[o+]', '[s+]', '[sH+]', '[se+]', '[se]', 'b', 'c', 'n', 'o', 'p', 's']
 
     if args.tokenization_mode == 'block':
         print('Max len: ', max_len)
         print('Scaffold max len: ', scaffold_max_len)
+
+    # Upstream pre-padded every SMILES with '<' here, before handing it to
+    # SmileDataset. That is redundant now -- tokenize_and_pad() in the dataset
+    # pads and truncates to the same length, so tokenising a pre-padded string
+    # and tokenising the raw one give identical token sequences -- and it made
+    # --aug_prob unusable: randomize_smiles() received a string with the padding
+    # already appended, which RDKit cannot parse, so any aug_prob > 0 died on
+    # the first augmented molecule. SmileDataset indexes positionally, so the
+    # columns are materialised as lists.
+    smiles = list(smiles)
+    vsmiles = list(vsmiles)
+    scaffold = list(scaffold)
+    vscaffold = list(vscaffold)
 
     train_dataset = SmileDataset(args, smiles, whole_string, max_len, prop=prop, aug_prob=args.aug_prob, scaffold=scaffold, scaffold_maxlen= scaffold_max_len)
     valid_dataset = SmileDataset(args, vsmiles, whole_string, max_len, prop=vprop, aug_prob=0, scaffold=vscaffold, scaffold_maxlen= scaffold_max_len)

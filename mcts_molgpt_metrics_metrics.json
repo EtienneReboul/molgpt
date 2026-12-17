@@ -1,0 +1,17 @@
+{
+  "csv_name": "mcts_molgpt_metrics",
+  "source": "exact_metrics.py (recomputed from sample CSV)",
+  "gen_size": 300000,
+  "batch_size": 512,
+  "gen_iter": 586,
+  "count": 1,
+  "n_requested": 300032,
+  "n_valid": 311501,
+  "n_unique": 288259,
+  "n_novel": 276344,
+  "n_reference": 1577768,
+  "validity": 1.0382259225682593,
+  "unique": 0.9253870774090612,
+  "novelty": 0.9586656444378147,
+  "novelty_reference": "datasets/molgpt_classic.csv"
+}

@@ -68,22 +68,40 @@ class Trainer:
 
         self.model = self.model.to(self.device)
 
-    def save_checkpoint(self, epoch, optimizer, best_loss):
+    def resume_path(self):
+        """Where the most recent epoch is stored, next to the best-model checkpoint.
+
+        ckpt_path only ever holds the best validation loss, so it is the wrong
+        thing to resume from under a wall-clock limit: if the job dies during
+        epoch 8 while the best epoch was 5, resuming from ckpt_path restarts at
+        6 and a chain of jobs can re-run the same non-improving epochs forever
+        without reaching max_epochs. This file is written after every epoch, so
+        resuming always moves forward. ckpt_path keeps its meaning -- best model,
+        which is what generation loads -- and is untouched by this.
+        """
+        return self.config.ckpt_path + '.last'
+
+    def save_checkpoint(self, epoch, optimizer, best_loss, path=None):
         raw_model = self.model.module if hasattr(self.model, "module") else self.model
-        ckpt_dir = os.path.dirname(self.config.ckpt_path)
+        path = path or self.config.ckpt_path
+        ckpt_dir = os.path.dirname(path)
         if ckpt_dir:
             os.makedirs(ckpt_dir, exist_ok=True)
-        logger.info("saving %s", self.config.ckpt_path)
+        logger.info("saving %s", path)
         torch.save({
             'epoch': epoch,
             'model_state_dict': raw_model.state_dict(),
             'optimizer_state_dict': optimizer.state_dict(),
             'best_loss': best_loss,
             'tokens': self.tokens,
-        }, self.config.ckpt_path)
+        }, path)
 
     def load_checkpoint(self, optimizer):
-        checkpoint = torch.load(self.config.ckpt_path, map_location=self.device, weights_only=True)
+        # Prefer the last-epoch checkpoint; fall back to the best-model one so
+        # that runs started before resume_path() existed still resume.
+        path = self.resume_path() if os.path.exists(self.resume_path()) else self.config.ckpt_path
+        logger.info("resuming from %s", path)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
         raw_model = self.model.module if hasattr(self.model, "module") else self.model
 
         if 'model_state_dict' in checkpoint:
@@ -201,6 +219,11 @@ class Trainer:
                 best_loss = test_loss
                 print(f'Saving at epoch {epoch + 1}')
                 self.save_checkpoint(epoch, optimizer, best_loss)
+
+            # Always record where the run got to, improvement or not, so that a
+            # job killed by the wall-clock limit resumes at the next epoch.
+            if self.config.ckpt_path is not None:
+                self.save_checkpoint(epoch, optimizer, best_loss, path=self.resume_path())
 
             if self.config.generate:
                 pattern =  "(\[[^\]]+]|<|Br?|Cl?|N|O|S|P|F|I|b|c|n|o|s|p|\(|\)|\.|=|#|-|\+|\\\\|\/|:|~|@|\?|>|\*|\$|\%[0-9]{2}|[0-9])"
